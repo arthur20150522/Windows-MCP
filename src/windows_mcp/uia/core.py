@@ -32,6 +32,21 @@ SEARCH_INTERVAL = 0.5  # search control interval seconds
 MAX_MOVE_SECOND = 1  # simulate mouse move or drag max seconds
 TIME_OUT_SECOND = 10
 OPERATION_WAIT_TIME = 0.5
+DEFAULT_CLICK_WAIT_TIME = 0.05
+
+
+def get_input_wait_time() -> float:
+    """Return post-click/input settle wait from WINDOWS_MCP_INPUT_WAIT_SECONDS (default 0.05s)."""
+    raw = os.getenv("WINDOWS_MCP_INPUT_WAIT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_CLICK_WAIT_TIME
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_CLICK_WAIT_TIME
+    if math.isfinite(val) and 0.0 <= val <= 5.0:
+        return val
+    return DEFAULT_CLICK_WAIT_TIME
 MAX_PATH = 260
 DEBUG_SEARCH_TIME = False
 DEBUG_EXIST_DISAPPEAR = False
@@ -333,46 +348,52 @@ def SendMessage(handle: int, msg: int, wParam: int, lParam: int) -> int:
     )
 
 
-def Click(x: int, y: int, waitTime: float = OPERATION_WAIT_TIME) -> None:
+def Click(x: int, y: int, waitTime: float | None = None) -> None:
     """
     Simulate mouse click at point x, y.
     x: int.
     y: int.
-    waitTime: float.
+    waitTime: float | None. Defaults to get_input_wait_time().
     """
+    eff_wait = get_input_wait_time() if waitTime is None else waitTime
     SetCursorPos(x, y)
     AbsoluteMouseEvent(MouseEventFlag.LeftDown, x, y)
-    time.sleep(0.05)
+    time.sleep(0.02)
     AbsoluteMouseEvent(MouseEventFlag.LeftUp, x, y)
-    time.sleep(waitTime)
+    if eff_wait > 0:
+        time.sleep(eff_wait)
 
 
-def MiddleClick(x: int, y: int, waitTime: float = OPERATION_WAIT_TIME) -> None:
+def MiddleClick(x: int, y: int, waitTime: float | None = None) -> None:
     """
     Simulate mouse middle click at point x, y.
     x: int.
     y: int.
-    waitTime: float.
+    waitTime: float | None. Defaults to get_input_wait_time().
     """
+    eff_wait = get_input_wait_time() if waitTime is None else waitTime
     SetCursorPos(x, y)
     AbsoluteMouseEvent(MouseEventFlag.MiddleDown, x, y)
-    time.sleep(0.05)
+    time.sleep(0.02)
     AbsoluteMouseEvent(MouseEventFlag.MiddleUp, x, y)
-    time.sleep(waitTime)
+    if eff_wait > 0:
+        time.sleep(eff_wait)
 
 
-def RightClick(x: int, y: int, waitTime: float = OPERATION_WAIT_TIME) -> None:
+def RightClick(x: int, y: int, waitTime: float | None = None) -> None:
     """
     Simulate mouse right click at point x, y.
     x: int.
     y: int.
-    waitTime: float.
+    waitTime: float | None. Defaults to get_input_wait_time().
     """
+    eff_wait = get_input_wait_time() if waitTime is None else waitTime
     SetCursorPos(x, y)
     AbsoluteMouseEvent(MouseEventFlag.RightDown, x, y)
-    time.sleep(0.05)
+    time.sleep(0.02)
     AbsoluteMouseEvent(MouseEventFlag.RightUp, x, y)
-    time.sleep(waitTime)
+    if eff_wait > 0:
+        time.sleep(eff_wait)
 
 
 def PressMouse(x: int, y: int, waitTime: float = OPERATION_WAIT_TIME) -> None:

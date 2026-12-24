@@ -67,6 +67,7 @@ class ControlCoordinator:
         self.call_lease_timeout_seconds = 30.0
         self.policy = "relaxed"
         self.consent_countdown_seconds = 10
+        self.auto_wait_seconds = 0.0
         self._lock = threading.Lock()
         # Granted by the consent prompt; revoked whenever the person takes the desktop.
         self._consented = False

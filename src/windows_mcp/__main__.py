@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 from windows_mcp.config import enable_debug, is_debug
 from windows_mcp.infrastructure.config import (
     ControlConfig,
+    validate_auto_wait,
     validate_idle_timeout,
     validate_language,
 )
@@ -165,6 +166,13 @@ def _choose_value(ctx: click.Context, name: str, cli_value, config_value, defaul
 def _control_timeout_option(ctx, param, value):
     try:
         return validate_idle_timeout(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), ctx=ctx, param=param) from exc
+
+
+def _control_auto_wait_option(ctx, param, value):
+    try:
+        return validate_auto_wait(value)
     except ValueError as exc:
         raise click.BadParameter(str(exc), ctx=ctx, param=param) from exc
 
@@ -447,6 +455,7 @@ def _build_mcp() -> FastMCP:
         controller.policy = _control_config.policy
         controller.idle_timeout_seconds = _control_config.idle_timeout_seconds
         controller.consent_countdown_seconds = _control_config.consent_countdown_seconds
+        controller.auto_wait_seconds = _control_config.auto_wait_seconds
 
         try:
             if controller.enabled:
@@ -836,6 +845,15 @@ def main():
     help="Desktop gate: relaxed (direct actions), balanced (also possible interference), strict (all tools). Restart required.",
 )
 @click.option(
+    "--control-auto-wait",
+    type=float,
+    default=0.0,
+    show_default=True,
+    envvar="WINDOWS_MCP_CONTROL_AUTO_WAIT_SECONDS",
+    callback=_control_auto_wait_option,
+    help="Max seconds to automatically wait for user idle when USER_CONTROL is active (0 disables). Restart required.",
+)
+@click.option(
     "--language",
     default="en",
     show_default=True,
@@ -864,6 +882,7 @@ def serve(
     control,
     control_idle_timeout,
     control_policy,
+    control_auto_wait,
     language,
 ):
     global _control_config
@@ -895,6 +914,9 @@ def serve(
     _control_config.enabled = _choose_value(ctx, "control", control, cfg.control.enabled, True)
     _control_config.idle_timeout_seconds = _choose_value(
         ctx, "control_idle_timeout", control_idle_timeout, cfg.control.idle_timeout_seconds, 10.0
+    )
+    _control_config.auto_wait_seconds = _choose_value(
+        ctx, "control_auto_wait", control_auto_wait, cfg.control.auto_wait_seconds, 0.0
     )
 
     language_tag = text_language.resolve(

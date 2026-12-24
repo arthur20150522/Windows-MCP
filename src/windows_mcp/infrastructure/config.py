@@ -54,6 +54,8 @@ class ControlConfig:
     policy: str = "relaxed"
     # Countdown before AI starts a new control period; 0 disables the prompt.
     consent_countdown_seconds: int = 10
+    # Max seconds to automatically wait for user idle on USER_CONTROL; 0 disables.
+    auto_wait_seconds: float = 0.0
 
 
 @dataclass
@@ -134,6 +136,19 @@ def validate_idle_timeout(raw: object) -> float:
     return value
 
 
+def validate_auto_wait(raw: object) -> float:
+    """Validate non-negative finite auto-wait seconds (0 disables automatic waiting)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError("control.auto_wait_seconds must be a finite non-negative number")
+    try:
+        value = float(raw)
+    except OverflowError:
+        raise ValueError("control.auto_wait_seconds must be a finite non-negative number") from None
+    if not math.isfinite(value) or value < 0 or value > 120:
+        raise ValueError("control.auto_wait_seconds must be between 0 and 120 seconds")
+    return value
+
+
 def load_config(path: Path | None) -> WindowsMCPConfig:
     """Load and validate TOML config file. Returns defaults when path is None."""
     cfg = WindowsMCPConfig()
@@ -211,6 +226,8 @@ def load_config(path: Path | None) -> WindowsMCPConfig:
         cfg.control.enabled = _strict_bool(control["enabled"], "control.enabled")
     if "idle_timeout_seconds" in control:
         cfg.control.idle_timeout_seconds = validate_idle_timeout(control["idle_timeout_seconds"])
+    if "auto_wait_seconds" in control:
+        cfg.control.auto_wait_seconds = validate_auto_wait(control["auto_wait_seconds"])
 
     if "consent_countdown_seconds" in control:
         value = _strict_int(
@@ -303,6 +320,8 @@ def write_config(cfg: WindowsMCPConfig, path: Path) -> None:
         control_lines.append(f"enabled = {str(ctrl.enabled).lower()}")
     if ctrl.idle_timeout_seconds != default_ctrl.idle_timeout_seconds:
         control_lines.append(f"idle_timeout_seconds = {ctrl.idle_timeout_seconds}")
+    if ctrl.auto_wait_seconds != default_ctrl.auto_wait_seconds:
+        control_lines.append(f"auto_wait_seconds = {ctrl.auto_wait_seconds}")
     if control_lines:
         lines += ["[control]", *control_lines, ""]
 

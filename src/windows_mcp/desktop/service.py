@@ -31,6 +31,7 @@ from windows_mcp.tree.host_process import (
     is_host_window,
 )
 from windows_mcp.desktop import screenshot as screenshot_capture
+from windows_mcp.desktop.window_rect import ensure_per_monitor_dpi_aware, get_foreground_hwnd, get_window_pid
 from windows_mcp.desktop.control import ControlBlocked, get_controller
 from windows_mcp.desktop import flash_overlay
 from windows_mcp.infrastructure import safe_get
@@ -278,6 +279,7 @@ def markdownify(html: str) -> str:
 
 class Desktop:
     def __init__(self):
+        ensure_per_monitor_dpi_aware()
         self.encoding = getpreferredencoding()
         self.tree = Tree(self)
         self.desktop_state = None
@@ -296,6 +298,7 @@ class Desktop:
         max_image_size: Size | None = None,
         update_labels: bool = False,
         tree_window_name: str | None = None,
+        window_info: dict[str, object] | None = None,
     ) -> DesktopState:
         use_annotation = use_annotation is True or (
             isinstance(use_annotation, str) and use_annotation.lower() == "true"
@@ -557,6 +560,7 @@ class Desktop:
             screenshot_backend=getattr(self, "_last_screenshot_backend", None)
             if use_vision
             else None,
+            screenshot_window=window_info,
             capture_sec=time() - start_time,
             host_windows_not_listed=sum(
                 1 for handle in host_handles if handle != focused_host_handle
@@ -1126,7 +1130,7 @@ class Desktop:
                     dbl_wait = uia.GetDoubleClickTime() / 2000.0
                     for i in range(clicks):
                         owner.checkpoint_current()
-                        uia.Click(x, y, waitTime=dbl_wait if i < clicks - 1 else 0.5)
+                        uia.Click(x, y, waitTime=dbl_wait if i < clicks - 1 else uia.get_input_wait_time())
                         owner.record_step_current()
                 else:
                     owner.checkpoint_current()
@@ -1161,6 +1165,8 @@ class Desktop:
         caret_position: Literal["start", "idle", "end"] = "idle",
         clear: bool | str = False,
         press_enter: bool | str = False,
+        paste: bool | str = False,
+        verify_readback: bool | str = True,
     ) -> str:
         """Click a field, optionally empty it, type the text and report what landed.
 
@@ -1176,21 +1182,24 @@ class Desktop:
         """
         clear = as_bool(clear, "clear")
         press_enter = as_bool(press_enter, "press_enter")
+        paste = as_bool(paste, "paste")
+        verify_readback = as_bool(verify_readback, "verify_readback")
         owner = get_controller()
         owner.checkpoint_current()
-        x, y = loc
-        self._validate_screen_point(x, y)
-        # The modal's focused field would take the keys, so refuse before any input.
-        self._refuse_if_blocked(x, y)
-        uia.Click(x, y)
-        owner.record_step_current()
+        if loc is not None:
+            x, y = loc
+            self._validate_screen_point(x, y)
+            # The modal's focused field would take the keys, so refuse before any input.
+            self._refuse_if_blocked(x, y)
+            uia.Click(x, y)
+            owner.record_step_current()
         if caret_position in ("start", "end"):
             key = "{Home}" if caret_position == "start" else "{End}"
             # In a multi-line field Home and End stop at the ends of the clicked
             # line; Ctrl+Home and Ctrl+End reach the start and end of the text.
             # Ctrl+End means something else in a grid or list, so only use it
             # once the focused element is the multi-line one that was clicked.
-            field = self._focused_element_at(x, y)
+            field = self._focused_element_at(loc[0], loc[1]) if loc is not None else None
             if field is not None and self._is_multiline(field):
                 key = "{Ctrl}" + key
             owner.checkpoint_current()
@@ -1199,13 +1208,24 @@ class Desktop:
         notes: list[str] = []
         target = None
         if clear:
-            sleep(0.5)
-            target = self._focused_control()
-            notes.append(self._clear_field(target))
+            sleep(0.15 if paste else 0.5)
+            candidate = self._focused_control()
+            target = candidate if self._control_matches_foreground(candidate) else None
+            if paste and target is None:
+                for key in ("{Ctrl}a", "{Back}"):
+                    owner.checkpoint_current()
+                    uia.SendKeys(key, waitTime=0.05)
+                    owner.record_step_current()
+                notes.append("Cleared with Ctrl+A, Backspace (paste mode).")
+            else:
+                notes.append(self._clear_field(target))
         # Per-key SendKeys for short text (so escape sequences keep working);
         # clipboard paste for long text (so the scan-code queue can't race).
         has_control_chars = any(c in text for c in ("\n", "\t", "{", "}"))
-        if len(text) >= self._LONG_TEXT_PASTE_THRESHOLD and not has_control_chars:
+        if paste:
+            if text:
+                self._paste_text(text)
+        elif len(text) >= self._LONG_TEXT_PASTE_THRESHOLD and not has_control_chars:
             self._paste_text(text)
         else:
             # Bump interval from 0.02 → 0.04. Keeps short-text speed acceptable
@@ -1216,8 +1236,8 @@ class Desktop:
                 owner.record_step_current()
             if text:
                 sleep(0.05)
-        if clear or text:
-            note, landed = self._read_back(target, text, clear, has_control_chars)
+        if verify_readback and (clear or text):
+            note, landed = self._read_back(target, text, clear, has_control_chars or paste)
             notes.append(note)
             if not landed:
                 if press_enter:
@@ -1243,6 +1263,25 @@ class Desktop:
             return uia.GetFocusedControl()
         except Exception:
             return None
+
+    @staticmethod
+    def _control_matches_foreground(control) -> bool:
+        """Return False when UIA focus belongs to another process than the foreground window."""
+        if control is None:
+            return True
+        try:
+            ctrl_pid = getattr(control, "ProcessId", None)
+            if not isinstance(ctrl_pid, int) or ctrl_pid <= 0:
+                return True
+            fg_hwnd = get_foreground_hwnd()
+            if not fg_hwnd:
+                return True
+            fg_pid = get_window_pid(fg_hwnd)
+            if fg_pid <= 0:
+                return True
+            return ctrl_pid == fg_pid
+        except Exception:
+            return True
 
     # How long a click may take to move keyboard focus before Type stops
     # waiting to learn which element it reached.
@@ -1427,6 +1466,12 @@ class Desktop:
         dashes) still hold the typed text, and those stay warnings.
         """
         now = self._focused_control()
+        if now is not None and not self._control_matches_foreground(now):
+            return (
+                "Skipped UIA read-back: focused UIA element belongs to a background process "
+                "(likely Swing/custom-drawn UI).",
+                True,
+            )
         if control is None:
             control = now
             if control is None:

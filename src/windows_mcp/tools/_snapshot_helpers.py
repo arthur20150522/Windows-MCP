@@ -15,6 +15,7 @@ from textwrap import dedent
 from windows_mcp.desktop.service import Desktop, Size
 from windows_mcp.desktop.utils import remove_private_use_chars, repair_surrogates
 from windows_mcp.desktop.views import DesktopState
+from windows_mcp.desktop.window_rect import resolve_window_region
 
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,33 @@ def _snapshot_profile_enabled() -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _screenshot_image_format() -> str:
+    raw = os.getenv("WINDOWS_MCP_SCREENSHOT_FORMAT", "png").strip().lower()
+    return "jpeg" if raw in {"jpg", "jpeg"} else "png"
+
+
+def _png_compress_level() -> int:
+    raw = os.getenv("WINDOWS_MCP_PNG_COMPRESS_LEVEL", "1").strip()
+    try:
+        lvl = int(raw)
+        if 0 <= lvl <= 9:
+            return lvl
+    except ValueError:
+        pass
+    return 1
+
+
+def _jpeg_quality() -> int:
+    raw = os.getenv("WINDOWS_MCP_JPEG_QUALITY", "88").strip()
+    try:
+        q = int(raw)
+        if 40 <= q <= 100:
+            return q
+    except ValueError:
+        pass
+    return 88
+
+
 def _as_region(value: list | str | None) -> list | None:
     if value is None or isinstance(value, list):
         return value
@@ -151,6 +179,9 @@ def capture_desktop_state(
     display: list[int] | None,
     region: list[int] | None,
     tool_name: str,
+    window: str | None = None,
+    hwnd: int | str | None = None,
+    sub_region: list[int] | None = None,
 ):
     profile_enabled = _snapshot_profile_enabled()
     profile_started_at = time.perf_counter()
@@ -161,6 +192,20 @@ def capture_desktop_state(
 
     if use_dom and not use_ui_tree:
         raise ValueError("use_dom=True requires use_ui_tree=True")
+
+    window_info: dict[str, object] | None = None
+    if window is not None or (hwnd is not None and str(hwnd).strip() != ""):
+        region, win_rect = resolve_window_region(
+            window=window,
+            hwnd=hwnd,
+            sub_region=sub_region,
+        )
+        window_info = win_rect.to_metadata_dict()
+        if sub_region is not None:
+            window_info["sub_region"] = [int(v) for v in sub_region]
+        display = None
+    elif sub_region is not None:
+        raise ValueError("sub_region requires window or hwnd")
 
     display_indices = Desktop.parse_display_selection(display)
 
@@ -184,6 +229,7 @@ def capture_desktop_state(
         # Labels number the elements a capture lists. Without the UI tree it lists none,
         # so the labels of the last Snapshot that did stay valid.
         update_labels=use_ui_tree,
+        window_info=window_info,
     )
     _log_capped_scale(scale, desktop_state, max_image_size)
     if profile_enabled:
@@ -206,9 +252,18 @@ def capture_desktop_state(
         stage_started_at = time.perf_counter()
 
     screenshot_bytes = None
+    screenshot_format = _screenshot_image_format()
     if use_vision and desktop_state.screenshot is not None:
         buffered = io.BytesIO()
-        desktop_state.screenshot.save(buffered, format="PNG")
+        if screenshot_format == "jpeg":
+            img = desktop_state.screenshot
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.save(buffered, format="JPEG", quality=_jpeg_quality(), optimize=False)
+        else:
+            desktop_state.screenshot.save(
+                buffered, format="PNG", compress_level=_png_compress_level()
+            )
         screenshot_bytes = buffered.getvalue()
         buffered.close()
     # The Desktop keeps a Snapshot's state until the next one. Everything after this
@@ -239,6 +294,7 @@ def capture_desktop_state(
         "active_desktop": active_desktop,
         "all_desktops": all_desktops,
         "screenshot_bytes": screenshot_bytes,
+        "screenshot_format": screenshot_format,
         "use_ui_tree": use_ui_tree,
     }
 
@@ -315,9 +371,26 @@ def build_snapshot_response(
         metadata_text += "\n"
     if desktop_state.screenshot_displays:
         metadata_text += f"Selected Displays: {','.join(str(index) for index in desktop_state.screenshot_displays)}\n"
+    win_meta = getattr(desktop_state, "screenshot_window", None)
+    if isinstance(win_meta, dict):
+        w_rect = win_meta.get("rect")
+        w_title = repair_surrogates(str(win_meta.get("title") or ""))
+        w_hwnd = win_meta.get("hwnd")
+        w_w = win_meta.get("width")
+        w_h = win_meta.get("height")
+        metadata_text += (
+            f"Target Window: {w_title!r} (hwnd={w_hwnd}, rect={w_rect}, size={w_w}x{w_h})\n"
+        )
+        if win_meta.get("sub_region") is not None:
+            metadata_text += f"Window Sub-Region: {win_meta['sub_region']}\n"
+        metadata_text += (
+            "Coordinate Space: window_relative (pass window/hwnd with relative [rx, ry] to "
+            "Click/Type/Scroll/Move/ActionBatch, or add window top-left to get screen coords)\n"
+        )
     if desktop_state.screenshot_region:
         metadata_text += f"Screenshot Region: {desktop_state.screenshot_region.xyxy_to_string()}\n"
-        metadata_text += "Coordinate Space: Virtual desktop coordinates\n"
+        if not isinstance(win_meta, dict):
+            metadata_text += "Coordinate Space: Virtual desktop coordinates\n"
         if include_ui_details and capture_result["use_ui_tree"]:
             metadata_text += (
                 "UI Tree Scope: Region-filtered. Windows and UI elements outside this region "
@@ -358,5 +431,6 @@ def build_snapshot_response(
 
     response = [response_text]
     if screenshot_bytes:
-        response.append(Image(data=screenshot_bytes, format="png"))
+        fmt = str(capture_result.get("screenshot_format") or "png")
+        response.append(Image(data=screenshot_bytes, format=fmt))
     return response

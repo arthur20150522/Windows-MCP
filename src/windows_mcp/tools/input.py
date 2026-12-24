@@ -15,6 +15,7 @@ from windows_mcp.desktop.utils import (
     remove_private_use_chars,
     repair_surrogates,
 )
+from windows_mcp.desktop.window_rect import resolve_window_point
 from windows_mcp.infrastructure import with_analytics
 from windows_mcp.tree.views import format_failed_windows_list
 from fastmcp import Context
@@ -272,7 +273,7 @@ def register(
             "Performs mouse clicks at specified coordinates [x, y] or passing a UI element's label/id. "
             "Supports button types: 'left' for selection/activation, 'right' for context menus, 'middle'. "
             "Supports clicks: 0=hover only (no click), 1=single click (select/focus), 2=double click (open/activate). "
-            "Provide either loc or label."
+            "Provide either loc or label. Pass window (title or 'foreground') or hwnd to interpret loc as window-relative [rx, ry]."
         ),
         annotations=ToolAnnotations(
             title="Click",
@@ -288,6 +289,8 @@ def register(
         label: int | None = None,
         button: Literal["left", "right", "middle"] = "left",
         clicks: int = 1,
+        window: str | None = None,
+        hwnd: int | str | None = None,
         ctx: Context = None,
     ) -> str:
         desktop = get_desktop()
@@ -302,6 +305,8 @@ def register(
             loc = _resolve_label(desktop, label)
         if len(loc) != 2:
             raise ValueError("Location must be a list of exactly 2 integers [x, y]")
+        if label is None:
+            loc, _ = resolve_window_point(loc, window=window, hwnd=hwnd)
         x, y = loc[0], loc[1]
         warning = desktop.click(loc=loc, button=button, clicks=clicks)
         num_clicks = {0: "Hover", 1: "Single", 2: "Double", 3: "Triple"}
@@ -311,7 +316,7 @@ def register(
 
     @mcp.tool(
         name="Type",
-        description="Types text at specified coordinates [x, y] or passing a UI element's label/id. Set clear=True to clear existing text first (Home, Shift+End, Backspace; never Ctrl+A, which many apps treat as 'mark every record'), False to append. The answer says how the field was cleared and what it reads back when the field exposes its text, and warns when focus moved away while typing (e.g. a message box took the keystrokes). If the field reads back without the typed text (wrong characters or nothing arrived), Type fails with an error and does not press Enter. Set press_enter=True to submit after typing. Set caret_position to 'start' or 'end' to type at the beginning or end of the field (Home/End; Ctrl+Home/Ctrl+End when the clicked field is a document or a native multi-line edit box, so the whole text rather than the clicked line), or 'idle' (default) to type where the click put the caret. Provide either loc or label. clear and press_enter accept only true or false. An empty text types nothing, so combine it with clear=True to just empty a field.",
+        description="Types text at specified coordinates [x, y] or passing a UI element's label/id. Set clear=True to clear existing text first (Home, Shift+End, Backspace; never Ctrl+A, which many apps treat as 'mark every record'), False to append. The answer says how the field was cleared and what it reads back when the field exposes its text, and warns when focus moved away while typing (e.g. a message box took the keystrokes). If the field reads back without the typed text (wrong characters or nothing arrived), Type fails with an error and does not press Enter. Set press_enter=True to submit after typing. Set caret_position to 'start' or 'end' to type at the beginning or end of the field (Home/End; Ctrl+Home/Ctrl+End when the clicked field is a document or a native multi-line edit box, so the whole text rather than the clicked line), or 'idle' (default) to type where the click put the caret. Provide either loc or label. clear and press_enter accept only true or false. An empty text types nothing, so combine it with clear=True to just empty a field. Pass window (title or 'foreground') or hwnd to interpret loc as window-relative [rx, ry]. Set paste=True to paste via clipboard (supports multiline prompts and custom-drawn/Swing UI); set verify_readback=False to skip UIA read-back checks.",
         annotations=ToolAnnotations(
             title="Type",
             readOnlyHint=False,
@@ -328,18 +333,26 @@ def register(
         clear: bool | str = False,
         caret_position: Literal["start", "idle", "end"] = "idle",
         press_enter: bool | str = False,
+        window: str | None = None,
+        hwnd: int | str | None = None,
+        paste: bool | str = False,
+        verify_readback: bool | str = True,
         ctx: Context = None,
     ) -> str:
         desktop = get_desktop()
         loc = _as_loc(loc)
         clear = _as_bool(clear, "clear")
         press_enter = _as_bool(press_enter, "press_enter")
+        paste = _as_bool(paste, "paste")
+        verify_readback = _as_bool(verify_readback, "verify_readback")
         if loc is None and label is None:
             raise ValueError("Either loc or label must be provided.")
         if label is not None:
             loc = _resolve_label(desktop, label)
         if len(loc) != 2:
             raise ValueError("Location must be a list of exactly 2 integers [x, y]")
+        if label is None:
+            loc, _ = resolve_window_point(loc, window=window, hwnd=hwnd)
         x, y = loc[0], loc[1]
         note = desktop.type(
             loc=loc,
@@ -347,13 +360,15 @@ def register(
             caret_position=caret_position,
             clear=clear,
             press_enter=press_enter,
+            paste=paste,
+            verify_readback=verify_readback,
         )
         result = f"Typed {text} at ({x},{y})."
         return f"{result} {note}" if isinstance(note, str) and note else result
 
     @mcp.tool(
         name="Scroll",
-        description="Scrolls at coordinates [x, y], a UI element's label/id, or current mouse position if loc=None. Type: vertical (default) or horizontal. Direction: up/down for vertical, left/right for horizontal. wheel_times controls amount (1 wheel ≈ 3-5 lines). Use for navigating long content, lists, and web pages.",
+        description="Scrolls at coordinates [x, y], a UI element's label/id, or current mouse position if loc=None. Type: vertical (default) or horizontal. Direction: up/down for vertical, left/right for horizontal. wheel_times controls amount (1 wheel ≈ 3-5 lines). Use for navigating long content, lists, and web pages. Pass window (title or 'foreground') or hwnd to interpret loc as window-relative [rx, ry].",
         annotations=ToolAnnotations(
             title="Scroll",
             readOnlyHint=False,
@@ -369,6 +384,8 @@ def register(
         type: Literal["horizontal", "vertical"] = "vertical",
         direction: Literal["up", "down", "left", "right"] = "down",
         wheel_times: int = 1,
+        window: str | None = None,
+        hwnd: int | str | None = None,
         ctx: Context = None,
     ) -> str:
         desktop = get_desktop()
@@ -377,6 +394,8 @@ def register(
             loc = _resolve_label(desktop, label)
         if loc and len(loc) != 2:
             raise ValueError("Location must be a list of exactly 2 integers [x, y]")
+        if loc and label is None:
+            loc, _ = resolve_window_point(loc, window=window, hwnd=hwnd)
         desktop.scroll(loc, type, direction, wheel_times)
         # The conditional used to cover the whole message, so a scroll at the
         # mouse position (loc=None) answered with an empty string.
@@ -395,7 +414,7 @@ def register(
             "tiles and pinned taskbar buttons ignore: there the drag does nothing even though "
             "the call succeeds, so use their context-menu commands (for example Move to front) "
             "instead and check the result with a Screenshot. "
-            "Provide either loc or label."
+            "Provide either loc or label. Pass window (title or 'foreground') or hwnd to interpret loc and from_loc as window-relative [rx, ry]."
         ),
         annotations=ToolAnnotations(
             title="Move",
@@ -412,6 +431,8 @@ def register(
         drag: bool | str = False,
         from_loc: list[int] | str | None = None,
         duration: float | int | str | None = None,
+        window: str | None = None,
+        hwnd: int | str | None = None,
         ctx: Context = None,
     ) -> str:
         desktop = get_desktop()
@@ -439,6 +460,10 @@ def register(
             loc = _as_point(loc, "loc")
             if from_loc is not None:
                 from_loc = _as_point(from_loc, "from_loc")
+        if label is None:
+            loc, _ = resolve_window_point(loc, window=window, hwnd=hwnd)
+            if from_loc is not None:
+                from_loc, _ = resolve_window_point(from_loc, window=window, hwnd=hwnd)
         x, y = loc[0], loc[1]
         if drag:
             result = desktop.drag(

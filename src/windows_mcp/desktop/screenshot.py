@@ -16,12 +16,50 @@ except ImportError:
     mss = None
 
 import windows_mcp.uia as uia
+from windows_mcp.desktop.wgc_capture import (
+    WgcCapturePool,
+    allow_wgc_border,
+    is_win11_or_newer,
+)
 
 #: dxcam, or None when unavailable. Imported on first use: the import costs
 #: 1.5-2.5 s (it builds a DXGI factory at module scope), which counts against
 #: the client's MCP startup budget (Claude Code's MCP_TIMEOUT defaults to 30 s).
 _DXCAM_UNLOADED = object()
 dxcam = _DXCAM_UNLOADED
+_WGC_UNLOADED = object()
+windows_capture = _WGC_UNLOADED
+
+
+def _windows_capture():
+    """Return the windows_capture module, importing it lazily; None if unavailable."""
+    global windows_capture
+    if windows_capture is _WGC_UNLOADED:
+        try:
+            import windows_capture as module
+        except Exception:
+            module = None
+        windows_capture = module
+    return windows_capture
+
+
+def _wgc_opt_in_enabled() -> bool:
+    val = os.getenv("WINDOWS_MCP_ENABLE_WGC", "").strip().lower()
+    return val in {"1", "true", "yes", "on"}
+
+
+def _foreground_signature() -> tuple[int, tuple[int, int, int, int]] | None:
+    """Return (foreground_hwnd, rect) for stale-frame detection, or None."""
+    try:
+        import win32gui
+
+        hwnd = int(win32gui.GetForegroundWindow() or 0)
+        if not hwnd:
+            return None
+        rect = tuple(int(v) for v in win32gui.GetWindowRect(hwnd))
+        return hwnd, rect
+    except Exception:
+        return None
 
 
 def _dxcam():
@@ -184,6 +222,75 @@ class _ScreenshotBackend:
         raise NotImplementedError
 
 
+class _WgcBackend(_ScreenshotBackend):
+    """Resident Windows Graphics Capture (WGC) ring-buffer backend."""
+
+    name = "wgc"
+    priority = 5
+
+    def __init__(self) -> None:
+        self._pool = WgcCapturePool()
+
+    @staticmethod
+    def _resolve_monitor(
+        capture_rect: uia.Rect | None,
+    ) -> tuple[int, tuple[int, int, int, int] | None, tuple[int, int]] | None:
+        if capture_rect is None:
+            return None
+        try:
+            monitors = uia.GetMonitorsRect()
+        except Exception:
+            return None
+        for idx, mon in enumerate(monitors, start=1):
+            if (
+                mon.left <= capture_rect.left
+                and mon.top <= capture_rect.top
+                and mon.right >= capture_rect.right
+                and mon.bottom >= capture_rect.bottom
+            ):
+                size = (mon.right - mon.left, mon.bottom - mon.top)
+                if mon == capture_rect:
+                    return idx, None, size
+                crop = (
+                    capture_rect.left - mon.left,
+                    capture_rect.top - mon.top,
+                    capture_rect.right - mon.left,
+                    capture_rect.bottom - mon.top,
+                )
+                return idx, crop, size
+        return None
+
+    def is_available(self, capture_rect: uia.Rect | None) -> bool:
+        if capture_rect is None:
+            return False
+        if not (_wgc_opt_in_enabled() or get_screenshot_backend() == "wgc"):
+            return False
+        if not is_win11_or_newer() and not allow_wgc_border():
+            return False
+        if _windows_capture() is None:
+            return False
+        return self._resolve_monitor(capture_rect) is not None
+
+    def capture(self, capture_rect: uia.Rect | None) -> Image.Image:
+        module = _windows_capture()
+        if module is None:
+            raise RuntimeError("windows-capture is not available")
+        resolved = self._resolve_monitor(capture_rect)
+        if resolved is None:
+            raise ValueError("WGC capture supports only regions contained within one display")
+        monitor_index, crop_box, expected_size = resolved
+        return self._pool.grab_monitor(
+            module,
+            monitor_index,
+            crop_box,
+            expected_size=expected_size,
+            fg_sig=_foreground_signature(),
+        )
+
+    def shutdown(self) -> None:
+        self._pool.shutdown()
+
+
 class _DxcamBackend(_ScreenshotBackend):
     """DXGI-based capture via the *dxcam* library."""
 
@@ -198,6 +305,7 @@ class _DxcamBackend(_ScreenshotBackend):
         self._last_frames: dict[tuple[int, int], object] = {}
         # When each output was last captured, by self._clock.
         self._last_used: dict[tuple[int, int], float] = {}
+        self._last_fg_sig: dict[tuple[int, int], object] = {}
         self._clock = time.monotonic
         # Held for a whole capture and for every release, so a camera is never
         # released (by the expiry timer or a display change) while it is in use.
@@ -298,6 +406,7 @@ class _DxcamBackend(_ScreenshotBackend):
         """Release one cached camera and forget its last frame."""
         self._last_frames.pop(camera_key, None)
         self._last_used.pop(camera_key, None)
+        self._last_fg_sig.pop(camera_key, None)
         camera = self._camera_cache.pop(camera_key, None)
         if camera is None:
             return
@@ -363,6 +472,7 @@ class _DxcamBackend(_ScreenshotBackend):
                 self._release_camera(camera_key)
             self._last_frames.clear()
             self._last_used.clear()
+            self._last_fg_sig.clear()
         finally:
             self._lock.release()
 
@@ -403,7 +513,14 @@ class _DxcamBackend(_ScreenshotBackend):
             if full is not None or time.monotonic() >= deadline:
                 break
             time.sleep(0.01)
+        cur_fg = _foreground_signature()
+        prev_fg = self._last_fg_sig.get(camera_key)
+        fg_changed = cur_fg is not None and prev_fg is not None and cur_fg != prev_fg
         if full is None:
+            if fg_changed and camera_key in self._last_frames:
+                self._last_frames.pop(camera_key, None)
+                self._last_fg_sig.pop(camera_key, None)
+                raise RuntimeError("DXGI frame stale after foreground window change")
             # Nothing changed since the last frame this camera returned.
             full = self._last_frames.get(camera_key)
         if full is None:
@@ -411,6 +528,7 @@ class _DxcamBackend(_ScreenshotBackend):
         if full is None:
             raise RuntimeError("DXGI capture returned no frame")
         self._last_frames[camera_key] = full
+        self._last_fg_sig[camera_key] = cur_fg
         self._last_used[camera_key] = self._clock()
         if region is None:
             return Image.fromarray(full)
@@ -462,7 +580,9 @@ class _MssBackend(_ScreenshotBackend):
     def capture(self, capture_rect: uia.Rect | None) -> Image.Image:
         if mss is None:
             raise RuntimeError("mss is not available")
-        with mss.mss() as sct:
+        mss_cls = getattr(mss, "MSS", None)
+        mss_ctor = mss_cls if isinstance(mss_cls, type) else mss.mss
+        with mss_ctor() as sct:
             if capture_rect is None:
                 monitor = sct.monitors[0]
             else:
@@ -519,7 +639,15 @@ def shutdown_dxcam() -> None:
 # own ``_shutdown`` handler, which calls CoUninitialize. Registering this one
 # afterwards makes it run first, so cameras are released while COM is still up.
 # Keep those imports above this line.
+def shutdown_wgc() -> None:
+    """Stop every resident WGC stream and its idle expiry timer."""
+    backend = _backend_instances.get(_WgcBackend.name)
+    if isinstance(backend, _WgcBackend):
+        backend.shutdown()
+
+
 atexit.register(shutdown_dxcam)
+atexit.register(shutdown_wgc)
 
 
 def _is_usable_capture(image: Image.Image | None) -> bool:

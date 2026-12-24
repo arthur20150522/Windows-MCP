@@ -264,72 +264,109 @@ class ControlToolGate(Middleware):
                     )
                 )
 
-        reject_user_state()
+        auto_wait_budget = max(
+            0.0, float(getattr(self.controller, "auto_wait_seconds", 0.0) or 0.0)
+        )
+        wait_deadline = time.monotonic() + auto_wait_budget if auto_wait_budget > 0 else 0.0
+
+        async def wait_if_user_active() -> None:
+            if wait_deadline <= 0:
+                return
+            while True:
+                status = self.controller.status()
+                state = status.get("state")
+                if state in ("ready", "ai"):
+                    return
+                if state == "user" and self.ask_consent and self.controller.would_ask():
+                    return
+                if state not in ("user", "takeover_pending"):
+                    return
+                remaining = wait_deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                hint = float(status.get("wait_seconds") or 0.0)
+                step = min(remaining, 0.5, max(0.05, hint) if hint > 0 else 0.25)
+                await asyncio.sleep(step)
+
         while True:
+            await wait_if_user_active()
+            reject_user_state()
+            while True:
+                try:
+                    await asyncio.wait_for(self._call_lock.acquire(), timeout=0.1)
+                    break
+                except asyncio.TimeoutError:
+                    await wait_if_user_active()
+                    reject_user_state()
+            retry_user_wait = False
             try:
-                await asyncio.wait_for(self._call_lock.acquire(), timeout=0.1)
-                break
-            except asyncio.TimeoutError:
-                reject_user_state()
-        try:
-            await self._request_consent()
-            try:
-                token = await self._begin_call(name)
-            except Exception as exc:
-                from windows_mcp.desktop.control import ControlBlocked
+                await self._request_consent()
+                try:
+                    token = await self._begin_call(name)
+                except Exception as exc:
+                    from windows_mcp.desktop.control import ControlBlocked
 
-                if not isinstance(exc, ControlBlocked):
-                    raise
-                raise self._blocked(exc) from exc
-            from windows_mcp.desktop.control_context import (
-                current_token,
-                current_steps,
-                current_request_closed,
-                StepCounter,
-                get_step_count,
-            )
-
-            context_token = current_token.set(token)
-            steps_token = current_steps.set(StepCounter())
-            # A worker may outlive this await. Revoke only this request, not the
-            # shared ownership generation used by subsequent calls.
-            request_closed = threading.Event()
-            request_marker = current_request_closed.set(request_closed)
-            try:
-                # A synchronous indicator failure can invalidate the lease
-                # during begin_call's state notification.
-                self.controller.checkpoint(token)
-                return await call_next(context)
-            except Exception as exc:
-                from windows_mcp.desktop.control import ControlBlocked
-                from windows_mcp.desktop.control_ledger import InputUnavailable
-                from windows_mcp.infrastructure.thread_affinity import UIAWorkerBusyError
-
-                cur: BaseException | None = exc
-                while cur is not None:
-                    if isinstance(cur, UIAWorkerBusyError):
-                        release = getattr(self.controller, "release", None)
-                        if callable(release):
-                            release()
-                        break
-                    cur = cur.__cause__ or cur.__context__
-                if isinstance(exc, ControlBlocked):
+                    if not isinstance(exc, ControlBlocked):
+                        raise
+                    if (
+                        wait_deadline > 0
+                        and exc.code in ("USER_CONTROL", "TAKEOVER_PENDING")
+                        and time.monotonic() < wait_deadline
+                    ):
+                        retry_user_wait = True
+                        continue
                     raise self._blocked(exc) from exc
-                if isinstance(exc, InputUnavailable):
-                    status = self.controller.status()
-                    status["executed_steps"] = get_step_count()
-                    code = (
-                        "CONTROL_UNAVAILABLE"
-                        if status["state"] == "unavailable"
-                        else "CONTROL_PREEMPTED"
-                    )
-                    raise self._blocked(ControlBlocked(code, status)) from exc
-                raise
+                from windows_mcp.desktop.control_context import (
+                    current_token,
+                    current_steps,
+                    current_request_closed,
+                    StepCounter,
+                    get_step_count,
+                )
+
+                context_token = current_token.set(token)
+                steps_token = current_steps.set(StepCounter())
+                # A worker may outlive this await. Revoke only this request, not the
+                # shared ownership generation used by subsequent calls.
+                request_closed = threading.Event()
+                request_marker = current_request_closed.set(request_closed)
+                try:
+                    # A synchronous indicator failure can invalidate the lease
+                    # during begin_call's state notification.
+                    self.controller.checkpoint(token)
+                    return await call_next(context)
+                except Exception as exc:
+                    from windows_mcp.desktop.control import ControlBlocked
+                    from windows_mcp.desktop.control_ledger import InputUnavailable
+                    from windows_mcp.infrastructure.thread_affinity import UIAWorkerBusyError
+
+                    cur: BaseException | None = exc
+                    while cur is not None:
+                        if isinstance(cur, UIAWorkerBusyError):
+                            release = getattr(self.controller, "release", None)
+                            if callable(release):
+                                release()
+                            break
+                        cur = cur.__cause__ or cur.__context__
+                    if isinstance(exc, ControlBlocked):
+                        raise self._blocked(exc) from exc
+                    if isinstance(exc, InputUnavailable):
+                        status = self.controller.status()
+                        status["executed_steps"] = get_step_count()
+                        code = (
+                            "CONTROL_UNAVAILABLE"
+                            if status["state"] == "unavailable"
+                            else "CONTROL_PREEMPTED"
+                        )
+                        raise self._blocked(ControlBlocked(code, status)) from exc
+                    raise
+                finally:
+                    request_closed.set()
+                    current_request_closed.reset(request_marker)
+                    current_steps.reset(steps_token)
+                    current_token.reset(context_token)
+                    self.controller.end_call(token)
             finally:
-                request_closed.set()
-                current_request_closed.reset(request_marker)
-                current_steps.reset(steps_token)
-                current_token.reset(context_token)
-                self.controller.end_call(token)
-        finally:
-            self._call_lock.release()
+                self._call_lock.release()
+                if retry_user_wait:
+                    await asyncio.sleep(0.05)

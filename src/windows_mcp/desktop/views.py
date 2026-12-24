@@ -81,6 +81,7 @@ class DesktopState:
     screenshot_displays: list[int] | None = None
     available_displays: list[Display] | None = None
     screenshot_backend: str | None = None
+    screenshot_window: dict[str, object] | None = None
     tree_state: TreeState | None = None
     capture_sec: float = 0.0
     # Windows of the program that launched the server, left out of `windows` on purpose.
