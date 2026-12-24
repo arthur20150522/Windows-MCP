@@ -310,7 +310,7 @@ class ControlToolGate(Middleware):
                         raise
                     if (
                         wait_deadline > 0
-                        and exc.code in ("USER_CONTROL", "TAKEOVER_PENDING")
+                        and exc.code in ("USER_CONTROL", "TAKEOVER_PENDING", "PHYSICAL_INPUT_HELD")
                         and time.monotonic() < wait_deadline
                     ):
                         retry_user_wait = True
@@ -349,15 +349,40 @@ class ControlToolGate(Middleware):
                             break
                         cur = cur.__cause__ or cur.__context__
                     if isinstance(exc, ControlBlocked):
+                        steps_done = exc.status.get("executed_steps", get_step_count())
+                        if (
+                            wait_deadline > 0
+                            and exc.code
+                            in (
+                                "CONTROL_PREEMPTED",
+                                "USER_CONTROL",
+                                "TAKEOVER_PENDING",
+                                "PHYSICAL_INPUT_HELD",
+                            )
+                            and steps_done == 0
+                            and self.controller.status().get("state") != "unavailable"
+                            and time.monotonic() < wait_deadline
+                        ):
+                            retry_user_wait = True
+                            continue
                         raise self._blocked(exc) from exc
                     if isinstance(exc, InputUnavailable):
                         status = self.controller.status()
-                        status["executed_steps"] = get_step_count()
+                        steps_done = get_step_count()
+                        status["executed_steps"] = steps_done
                         code = (
                             "CONTROL_UNAVAILABLE"
                             if status["state"] == "unavailable"
                             else "CONTROL_PREEMPTED"
                         )
+                        if (
+                            wait_deadline > 0
+                            and code == "CONTROL_PREEMPTED"
+                            and steps_done == 0
+                            and time.monotonic() < wait_deadline
+                        ):
+                            retry_user_wait = True
+                            continue
                         raise self._blocked(ControlBlocked(code, status)) from exc
                     raise
                 finally:
@@ -369,4 +394,4 @@ class ControlToolGate(Middleware):
             finally:
                 self._call_lock.release()
                 if retry_user_wait:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.08)

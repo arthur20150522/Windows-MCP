@@ -149,6 +149,22 @@ def validate_auto_wait(raw: object) -> float:
     return value
 
 
+def validate_consent_countdown(raw: object) -> int:
+    """Validate integer consent countdown seconds (0..60; 0 disables prompt)."""
+    value = _strict_int(raw, "control.consent_countdown_seconds")
+    if not 0 <= value <= 60:
+        raise ValueError("control.consent_countdown_seconds must be between 0 and 60")
+    return value
+
+
+def validate_mouse_takeover_units(raw: object) -> int:
+    """Validate integer raw mouse takeover threshold (40..2000)."""
+    value = _strict_int(raw, "control.mouse_takeover_units")
+    if not 40 <= value <= 2000:
+        raise ValueError("control.mouse_takeover_units must be between 40 and 2000")
+    return value
+
+
 def load_config(path: Path | None) -> WindowsMCPConfig:
     """Load and validate TOML config file. Returns defaults when path is None."""
     cfg = WindowsMCPConfig()

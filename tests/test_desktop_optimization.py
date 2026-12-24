@@ -274,7 +274,7 @@ def test_action_batch_executes_and_aborts_on_unexpected_foreground_change(
         lambda loc, window=None, hwnd=None: ([100 + loc[0], 100 + loc[1]], win),
     )
 
-    fg_sequence = [500, 999]  # After step 0, unexpected popup hwnd=999 steals focus
+    fg_sequence = [999]  # Before step 1, unexpected popup hwnd=999 steals focus
     monkeypatch.setattr(batch_tool_mod, "get_foreground_hwnd", lambda: fg_sequence.pop(0) if fg_sequence else 999)
     monkeypatch.setattr(
         batch_tool_mod,
@@ -393,3 +393,345 @@ def test_dxcam_drops_stale_frame_when_foreground_window_changes(
     fg[0] = (200, (200, 100, 900, 700))
     with pytest.raises(RuntimeError, match="stale after foreground window change"):
         backend.capture(Rect(0, 0, 40, 20))
+
+
+# ---------------------------------------------------------------------------
+# Temporary user intervention & seamless resume tests
+# ---------------------------------------------------------------------------
+
+
+def test_control_gate_retries_physical_input_held_and_zero_step_preempted() -> None:
+    """PHYSICAL_INPUT_HELD and 0-step CONTROL_PREEMPTED auto-wait and succeed once idle."""
+
+    class _PreemptThenReadyController:
+        def __init__(self) -> None:
+            self.enabled = True
+            self.policy = "relaxed"
+            self.auto_wait_seconds = 2.0
+            self.begin_attempts = 0
+            self.ended = 0
+            self.state = "ready"
+
+        def status(self) -> dict:
+            return {"state": self.state, "wait_seconds": 0.05 if self.state == "user" else 0.0}
+
+        def would_ask(self) -> bool:
+            return False
+
+        def open_consent(self) -> bool:
+            return False
+
+        def begin_call(self, name: str) -> int:
+            self.begin_attempts += 1
+            if self.begin_attempts == 1:
+                raise ControlBlocked("PHYSICAL_INPUT_HELD", {"state": "ready"})
+            self.state = "ai"
+            return self.begin_attempts
+
+        def checkpoint(self, token: int) -> None:
+            return None
+
+        def end_call(self, token: int) -> None:
+            self.ended += 1
+
+    ctrl = _PreemptThenReadyController()
+    gate = ControlToolGate(ctrl, ControlNotifier(ctrl))
+    ctx = SimpleNamespace(
+        message=SimpleNamespace(name="Click", arguments={"loc": [10, 10]}),
+        fastmcp_context=None,
+    )
+    run_count = [0]
+
+    async def _next(_ctx):
+        run_count[0] += 1
+        if run_count[0] == 1:
+            # Simulate user grabbing mouse before any click was injected (executed_steps=0).
+            ctrl.state = "user"
+            raise ControlBlocked("CONTROL_PREEMPTED", {"state": "user", "executed_steps": 0})
+        return "resumed-ok"
+
+    # Flip state back to ready shortly after preemption.
+    orig_status = ctrl.status
+    user_polls = [0]
+
+    def _status_transition():
+        if ctrl.state == "user":
+            user_polls[0] += 1
+            if user_polls[0] >= 2:
+                ctrl.state = "ready"
+        return orig_status()
+
+    ctrl.status = _status_transition
+
+    result = asyncio.run(gate.on_call_tool(ctx, _next))
+    assert result == "resumed-ok"
+    assert run_count[0] == 2
+    assert ctrl.begin_attempts == 3
+    assert ctrl.ended == 2
+
+
+def test_control_gate_does_not_replay_nonzero_step_preemption() -> None:
+    """Once >= 1 step was injected, CONTROL_PREEMPTED must surface rather than replaying."""
+
+    class _ActiveController:
+        enabled = True
+        policy = "relaxed"
+        auto_wait_seconds = 2.0
+
+        def status(self) -> dict:
+            return {"state": "ready", "wait_seconds": 0.0}
+
+        def would_ask(self) -> bool:
+            return False
+
+        def open_consent(self) -> bool:
+            return False
+
+        def begin_call(self, name: str) -> int:
+            return 1
+
+        def checkpoint(self, token: int) -> None:
+            return None
+
+        def end_call(self, token: int) -> None:
+            return None
+
+    ctrl = _ActiveController()
+    gate = ControlToolGate(ctrl, ControlNotifier(ctrl))
+    ctx = SimpleNamespace(
+        message=SimpleNamespace(name="Type", arguments={"loc": [10, 10], "text": "hi"}),
+        fastmcp_context=None,
+    )
+    calls = [0]
+
+    async def _next(_ctx):
+        calls[0] += 1
+        raise ControlBlocked("CONTROL_PREEMPTED", {"state": "user", "executed_steps": 2})
+
+    with pytest.raises(ToolError) as exc_info:
+        asyncio.run(gate.on_call_tool(ctx, _next))
+    assert calls[0] == 1
+    assert json.loads(str(exc_info.value))["code"] == "CONTROL_PREEMPTED"
+
+
+def test_action_batch_pauses_restores_window_and_resumes_from_paused_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """User intervenes between step 0 and step 1; ActionBatch pauses, refocuses IDE, and runs step 1 once."""
+    from windows_mcp.desktop.control_context import StepCounter, current_steps, current_token
+
+    win = window_rect.WindowRectInfo(hwnd=500, title="IDE", left=100, top=100, right=1100, bottom=900)
+    monkeypatch.setattr(batch_tool_mod, "resolve_window", lambda window=None, hwnd=None: win)
+    monkeypatch.setattr(
+        batch_tool_mod,
+        "resolve_window_point",
+        lambda loc, window=None, hwnd=None: ([100 + loc[0], 100 + loc[1]], win),
+    )
+    monkeypatch.setattr(batch_tool_mod, "get_window_rect", lambda hwnd: win if hwnd == 500 else None)
+
+    fg_hwnd = [500]
+    monkeypatch.setattr(batch_tool_mod, "get_foreground_hwnd", lambda: fg_hwnd[0])
+
+    class _ResumeController:
+        def __init__(self) -> None:
+            self.enabled = True
+            self.auto_wait_seconds = 3.0
+            self.active_token = 1
+            self.state = "ai"
+            self.user_polls = 0
+            self.ended = 0
+
+        def status(self) -> dict:
+            if self.state == "user":
+                self.user_polls += 1
+                if self.user_polls >= 2:
+                    self.state = "ready"
+            return {"state": self.state, "wait_seconds": 0.02 if self.state == "user" else 0.0}
+
+        def begin_call(self, name: str) -> int:
+            self.active_token += 1
+            self.state = "ai"
+            return self.active_token
+
+        def checkpoint(self, token: int) -> None:
+            if token != self.active_token or self.state != "ai":
+                raise ControlBlocked("CONTROL_PREEMPTED", {"state": "user", "executed_steps": 0})
+
+        def end_call(self, token: int) -> None:
+            self.ended += 1
+
+    ctrl = _ResumeController()
+    monkeypatch.setattr(batch_tool_mod, "get_controller", lambda: ctrl)
+
+    registered = {}
+
+    class MiniMCP:
+        def tool(self, *, name, **kwargs):
+            def dec(fn):
+                registered[name] = fn
+                return fn
+
+            return dec
+
+    fake_desktop = MagicMock()
+
+    def _click_side_effect(loc, button="left", clicks=1):
+        # Step 0 succeeds, then user grabs mouse and clicks another window (hwnd=888).
+        ctrl.state = "user"
+        fg_hwnd[0] = 888
+        return ""
+
+    def _bring_to_top(hwnd: int):
+        fg_hwnd[0] = hwnd
+
+    fake_desktop.click.side_effect = _click_side_effect
+    fake_desktop.bring_window_to_top.side_effect = _bring_to_top
+
+    batch_tool_mod.register(MiniMCP(), get_desktop=lambda: fake_desktop, get_analytics=lambda: None)
+
+    tok_marker = current_token.set(1)
+    steps_marker = current_steps.set(StepCounter())
+    try:
+        out = asyncio.run(
+            registered["ActionBatch"](
+                steps=[
+                    {"action": "click", "loc": [20, 30]},
+                    {"action": "shortcut", "shortcut": "ctrl+v"},
+                ],
+                window="IDE",
+                guard_foreground=True,
+                capture_after=False,
+            )
+        )
+    finally:
+        current_steps.reset(steps_marker)
+        current_token.reset(tok_marker)
+
+    assert "ActionBatch completed (2/2 steps executed)" in out
+    assert "paused before step 1 for user intervention" in out
+    fake_desktop.click.assert_called_once_with(loc=[120, 130], button="left", clicks=1)
+    fake_desktop.bring_window_to_top.assert_called_once_with(500)
+    fake_desktop.shortcut.assert_called_once_with("ctrl+v")
+
+
+def test_action_batch_aborts_if_target_window_closed_during_user_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from windows_mcp.desktop.control_context import StepCounter, current_steps, current_token
+
+    win = window_rect.WindowRectInfo(hwnd=500, title="IDE", left=100, top=100, right=1100, bottom=900)
+    monkeypatch.setattr(batch_tool_mod, "resolve_window", lambda window=None, hwnd=None: win)
+    monkeypatch.setattr(
+        batch_tool_mod,
+        "resolve_window_point",
+        lambda loc, window=None, hwnd=None: ([100 + loc[0], 100 + loc[1]], win),
+    )
+
+    window_alive = [True]
+    monkeypatch.setattr(
+        batch_tool_mod, "get_window_rect", lambda hwnd: win if window_alive[0] and hwnd == 500 else None
+    )
+    monkeypatch.setattr(batch_tool_mod, "get_foreground_hwnd", lambda: 500 if window_alive[0] else 999)
+
+    class _Ctrl:
+        enabled = True
+        auto_wait_seconds = 2.0
+        state = "ai"
+        tok = 1
+
+        def status(self) -> dict:
+            if self.state == "user":
+                self.state = "ready"
+            return {"state": self.state, "wait_seconds": 0.0}
+
+        def begin_call(self, name: str) -> int:
+            self.tok += 1
+            self.state = "ai"
+            return self.tok
+
+        def checkpoint(self, token: int) -> None:
+            if token != self.tok or self.state != "ai":
+                raise ControlBlocked("CONTROL_PREEMPTED", {"state": "user", "executed_steps": 0})
+
+        def end_call(self, token: int) -> None:
+            return None
+
+    ctrl = _Ctrl()
+    monkeypatch.setattr(batch_tool_mod, "get_controller", lambda: ctrl)
+
+    registered = {}
+
+    class MiniMCP:
+        def tool(self, *, name, **kwargs):
+            def dec(fn):
+                registered[name] = fn
+                return fn
+
+            return dec
+
+    fake_desktop = MagicMock()
+
+    def _click_then_user_closes(_loc=None, **kwargs):
+        ctrl.state = "user"
+        window_alive[0] = False
+        return ""
+
+    fake_desktop.click.side_effect = _click_then_user_closes
+    batch_tool_mod.register(MiniMCP(), get_desktop=lambda: fake_desktop, get_analytics=lambda: None)
+
+    tok_marker = current_token.set(1)
+    steps_marker = current_steps.set(StepCounter())
+    try:
+        out = asyncio.run(
+            registered["ActionBatch"](
+                steps=[
+                    {"action": "click", "loc": [20, 30]},
+                    {"action": "shortcut", "shortcut": "ctrl+v"},
+                ],
+                window="IDE",
+                guard_foreground=True,
+                capture_after=False,
+            )
+        )
+    finally:
+        current_steps.reset(steps_marker)
+        current_token.reset(tok_marker)
+
+    assert "ActionBatch aborted (1/2 steps executed)" in out
+    assert "closed or minimized" in out
+    fake_desktop.shortcut.assert_not_called()
+
+
+def test_cli_control_consent_and_takeover_units_options(monkeypatch, tmp_path) -> None:
+    from click.testing import CliRunner
+    from windows_mcp import __main__ as cli
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("[control]\nidle_timeout_seconds = 5.0\n", encoding="utf-8")
+    captured = []
+    monkeypatch.setattr(cli, "_control_config", ControlConfig())
+    monkeypatch.setattr(cli, "install_selfpipe_guard", lambda: None)
+    monkeypatch.setattr(cli.asyncio, "set_event_loop_policy", lambda _: None)
+    monkeypatch.setattr(cli, "_run_server", lambda **kw: captured.append(cli._control_config))
+
+    res = CliRunner().invoke(
+        cli.main,
+        [
+            "serve",
+            "--config",
+            str(cfg_path),
+            "--control-idle-timeout",
+            "3.0",
+            "--control-auto-wait",
+            "60",
+            "--control-consent-countdown",
+            "0",
+            "--control-mouse-takeover-units",
+            "700",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured[0].idle_timeout_seconds == 3.0
+    assert captured[0].auto_wait_seconds == 60.0
+    assert captured[0].consent_countdown_seconds == 0
+    assert captured[0].mouse_takeover_units == 700

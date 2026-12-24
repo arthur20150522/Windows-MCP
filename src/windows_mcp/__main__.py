@@ -3,8 +3,10 @@ from windows_mcp.config import enable_debug, is_debug
 from windows_mcp.infrastructure.config import (
     ControlConfig,
     validate_auto_wait,
+    validate_consent_countdown,
     validate_idle_timeout,
     validate_language,
+    validate_mouse_takeover_units,
 )
 from windows_mcp import language as text_language
 from windows_mcp.infrastructure import (
@@ -173,6 +175,20 @@ def _control_timeout_option(ctx, param, value):
 def _control_auto_wait_option(ctx, param, value):
     try:
         return validate_auto_wait(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), ctx=ctx, param=param) from exc
+
+
+def _control_consent_countdown_option(ctx, param, value):
+    try:
+        return validate_consent_countdown(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), ctx=ctx, param=param) from exc
+
+
+def _control_mouse_takeover_units_option(ctx, param, value):
+    try:
+        return validate_mouse_takeover_units(value)
     except ValueError as exc:
         raise click.BadParameter(str(exc), ctx=ctx, param=param) from exc
 
@@ -854,6 +870,24 @@ def main():
     help="Max seconds to automatically wait for user idle when USER_CONTROL is active (0 disables). Restart required.",
 )
 @click.option(
+    "--control-consent-countdown",
+    type=int,
+    default=10,
+    show_default=True,
+    envvar="WINDOWS_MCP_CONTROL_CONSENT_COUNTDOWN",
+    callback=_control_consent_countdown_option,
+    help="Countdown seconds before AI starts a control period (0 disables consent prompt). Restart required.",
+)
+@click.option(
+    "--control-mouse-takeover-units",
+    type=int,
+    default=500,
+    show_default=True,
+    envvar="WINDOWS_MCP_CONTROL_MOUSE_TAKEOVER_UNITS",
+    callback=_control_mouse_takeover_units_option,
+    help="Raw mouse movement units required to take control back from AI (40-2000). Restart required.",
+)
+@click.option(
     "--language",
     default="en",
     show_default=True,
@@ -883,6 +917,8 @@ def serve(
     control_idle_timeout,
     control_policy,
     control_auto_wait,
+    control_consent_countdown,
+    control_mouse_takeover_units,
     language,
 ):
     global _control_config
@@ -917,6 +953,20 @@ def serve(
     )
     _control_config.auto_wait_seconds = _choose_value(
         ctx, "control_auto_wait", control_auto_wait, cfg.control.auto_wait_seconds, 0.0
+    )
+    _control_config.consent_countdown_seconds = _choose_value(
+        ctx,
+        "control_consent_countdown",
+        control_consent_countdown,
+        cfg.control.consent_countdown_seconds,
+        10,
+    )
+    _control_config.mouse_takeover_units = _choose_value(
+        ctx,
+        "control_mouse_takeover_units",
+        control_mouse_takeover_units,
+        cfg.control.mouse_takeover_units,
+        500,
     )
 
     language_tag = text_language.resolve(
